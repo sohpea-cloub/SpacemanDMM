@@ -145,3 +145,16 @@ fn pragma_consumes_its_whole_line() {
         vec![Ident("X".into(), false)],
     );
 }
+
+#[test]
+fn file_macro_without_an_environment_directory() {
+    // An environment path with no parent directory must not panic.
+    let ctx = dm::Context::default();
+    let pp = Preprocessor::from_buffer(&ctx, "".into(), "__FILE__\n");
+    let tokens: Vec<_> = pp.map(|t| t.token).collect();
+    assert!(
+        tokens
+            .iter()
+            .any(|t| matches!(t, dm::lexer::Token::String(..)))
+    );
+}
