@@ -51,6 +51,8 @@ pub struct Context {
     ///
     /// Preserves formatting such as `1e3` and `1.0`.
     written_texts: RefCell<std::collections::BTreeMap<Location, Box<str>>>,
+    /// See [`Context::set_clamp_integer_literals`].
+    clamp_integer_literals: Cell<bool>,
 }
 
 impl FileList {
@@ -104,6 +106,20 @@ impl Context {
     /// Set a severity at and above which errors will be printed immediately.
     pub fn set_print_severity(&mut self, print_severity: Option<Severity>) {
         self.print_severity = print_severity;
+    }
+
+    /// Enables or disables pre-515.1644 BYOND integer-literal clamping.
+    ///
+    /// When enabled, integer literals above `i32::MAX` clamp to `i32::MAX`,
+    /// including hexadecimal and octal forms. Exponent and decimal-point
+    /// forms are unaffected. Disabled by default.
+    pub fn set_clamp_integer_literals(&self, clamp: bool) {
+        self.clamp_integer_literals.set(clamp);
+    }
+
+    /// Returns whether pre-515.1644 integer-literal clamping is enabled.
+    pub fn clamp_integer_literals(&self) -> bool {
+        self.clamp_integer_literals.get()
     }
 
     /// Get the configuration.
