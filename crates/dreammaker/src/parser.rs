@@ -1119,10 +1119,12 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                                 last_part,
                             ))
                         });
+                        // Use the declaration's start, because parsing may have advanced into
+                        // the next file.
                         self.tree.declare_var(
                             current,
                             last_part,
-                            self.location,
+                            entry_start,
                             docs,
                             var_type.build(),
                             var_suffix.into_initializer(),
