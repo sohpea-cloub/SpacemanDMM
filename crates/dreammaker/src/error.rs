@@ -53,6 +53,8 @@ pub struct Context {
     written_texts: RefCell<std::collections::BTreeMap<Location, Box<str>>>,
     /// See [`Context::set_clamp_integer_literals`].
     clamp_integer_literals: Cell<bool>,
+    /// See [`Context::first_macro_start`].
+    macro_starts: RefCell<std::collections::BTreeSet<Location>>,
 }
 
 impl FileList {
@@ -358,6 +360,21 @@ impl Context {
     /// Returns a literal's recorded source text, if available.
     pub fn written_text(&self, at: Location) -> Option<Box<str>> {
         self.written_texts.borrow().get(&at).cloned()
+    }
+
+    /// Records a source macro invocation that has no expansion token at its
+    /// location.
+    pub(crate) fn note_macro_start(&self, at: Location) {
+        self.macro_starts.borrow_mut().insert(at);
+    }
+
+    /// Returns the first source macro invocation in `range` with no
+    /// expansion token at its location.
+    ///
+    /// Includes empty expansions and multiline calls. Their tokens are
+    /// located at the closing parenthesis, matching DreamMaker's `__LINE__`.
+    pub fn first_macro_start(&self, range: std::ops::Range<Location>) -> Option<Location> {
+        self.macro_starts.borrow().range(range).next().copied()
     }
 
     /// Push an error or other diagnostic to the context.
