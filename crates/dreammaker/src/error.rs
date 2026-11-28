@@ -46,6 +46,21 @@ pub struct Context {
     errors: RefCell<Vec<DMError>>,
     /// Time spent reading from disk during preprocessing.
     io_time: Cell<std::time::Duration>,
+    /// Original literal text, indexed by source location, for macro
+    /// stringification.
+    ///
+    /// Preserves formatting such as `1e3` and `1.0`.
+    written_texts: RefCell<std::collections::BTreeMap<Location, Box<str>>>,
+    /// See [`Context::set_clamp_integer_literals`].
+    clamp_integer_literals: Cell<bool>,
+    /// See [`Context::first_macro_start`].
+    macro_starts: RefCell<std::collections::BTreeSet<Location>>,
+    /// Start locations of preprocessor directives.
+    directives: RefCell<std::collections::BTreeSet<Location>>,
+    /// End lines of multiline tokens, indexed by start location.
+    ///
+    /// For interpolated text, only the final segment is recorded.
+    token_ends: RefCell<std::collections::BTreeMap<Location, u32>>,
 }
 
 impl FileList {
@@ -99,6 +114,20 @@ impl Context {
     /// Set a severity at and above which errors will be printed immediately.
     pub fn set_print_severity(&mut self, print_severity: Option<Severity>) {
         self.print_severity = print_severity;
+    }
+
+    /// Enables or disables pre-515.1644 BYOND integer-literal clamping.
+    ///
+    /// When enabled, integer literals above `i32::MAX` clamp to `i32::MAX`,
+    /// including hexadecimal and octal forms. Exponent and decimal-point
+    /// forms are unaffected. Disabled by default.
+    pub fn set_clamp_integer_literals(&self, clamp: bool) {
+        self.clamp_integer_literals.set(clamp);
+    }
+
+    /// Returns whether pre-515.1644 integer-literal clamping is enabled.
+    pub fn clamp_integer_literals(&self) -> bool {
+        self.clamp_integer_literals.get()
     }
 
     /// Get the configuration.
@@ -328,6 +357,52 @@ impl Context {
 
     // ------------------------------------------------------------------------
     // Errors
+
+    /// Records a literal's original source text for macro stringification.
+    pub fn note_written_text(&self, at: Location, text: &str) {
+        self.written_texts.borrow_mut().insert(at, text.into());
+    }
+
+    /// Returns a literal's recorded source text, if available.
+    pub fn written_text(&self, at: Location) -> Option<Box<str>> {
+        self.written_texts.borrow().get(&at).cloned()
+    }
+
+    /// Records a source macro invocation that has no expansion token at its
+    /// location.
+    pub(crate) fn note_macro_start(&self, at: Location) {
+        self.macro_starts.borrow_mut().insert(at);
+    }
+
+    /// Returns the first source macro invocation in `range` with no
+    /// expansion token at its location.
+    ///
+    /// Includes empty expansions and multiline calls. Their tokens are
+    /// located at the closing parenthesis, matching DreamMaker's `__LINE__`.
+    pub fn first_macro_start(&self, range: std::ops::Range<Location>) -> Option<Location> {
+        self.macro_starts.borrow().range(range).next().copied()
+    }
+
+    /// Records the end line of a multiline token.
+    pub(crate) fn note_token_end(&self, start: Location, line: u32) {
+        self.token_ends.borrow_mut().insert(start, line);
+    }
+
+    /// Returns the end line of the token at `start`, if it spans multiple
+    /// lines.
+    pub fn token_end(&self, start: Location) -> Option<u32> {
+        self.token_ends.borrow().get(&start).copied()
+    }
+
+    /// Records where a preprocessor directive starts.
+    pub(crate) fn note_directive(&self, at: Location) {
+        self.directives.borrow_mut().insert(at);
+    }
+
+    /// Returns the first preprocessor directive in `range`.
+    pub fn first_directive(&self, range: std::ops::Range<Location>) -> Option<Location> {
+        self.directives.borrow().range(range).next().copied()
+    }
 
     /// Push an error or other diagnostic to the context.
     pub fn register_error(&self, error: DMError) {

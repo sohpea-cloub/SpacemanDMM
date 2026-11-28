@@ -108,6 +108,24 @@ pub struct ProcValue {
     pub code: Option<Block>,
     #[get_size(size_fn = heap_size_of_location_range)]
     pub body_range: Option<Range<Location>>,
+    /// First debug line before the body.
+    ///
+    /// This is the first non-empty line after the header, including macros
+    /// that expand to nothing. For an empty body, it is the next non-empty
+    /// line after the proc.
+    pub first_line: Option<u32>,
+    /// Next non-empty line after each statement, indexed by statement
+    /// location.
+    ///
+    /// Includes preprocessor directives and macros that expand to nothing.
+    pub next_lines: Box<[(Location, u32)]>,
+    /// End lines of multiline terms, dot follows (including arguments), and
+    /// `if`/`while` conditions, indexed by start location.
+    pub end_lines: Box<[(Location, u32)]>,
+    /// Binary operator lines, indexed by the following operand's location.
+    ///
+    /// Includes operators at the end of the previous line.
+    pub operator_lines: Box<[(Location, u32)]>,
 }
 
 #[derive(Debug, Default, GetSize)]
@@ -1249,6 +1267,10 @@ impl ObjectTreeBuilder {
             docs: Default::default(),
             code,
             body_range,
+            first_line: None,
+            next_lines: Box::new([]),
+            end_lines: Box::new([]),
+            operator_lines: Box::new([]),
         };
 
         // DM really does reorder the declaration to appear before the override,
@@ -1377,6 +1399,7 @@ impl ObjectTreeBuilder {
                 default: None,
                 in_list: None,
                 location: Location::BUILTINS,
+                absolute: false,
             })
             .collect();
         let (parent, mut proc_name) = self.get_from_path(location, &mut path, len).unwrap();

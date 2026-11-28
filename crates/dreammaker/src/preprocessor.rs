@@ -125,6 +125,8 @@ impl DefineHistory {
             danger_idents: Default::default(),
             docs_in: Default::default(),
             in_interp_string: 0,
+            empty_watch: None,
+            output_count: 0,
             annotations: None,
         }
     }
@@ -150,6 +152,8 @@ impl DefineHistory {
             danger_idents: Default::default(),
             docs_in: Default::default(),
             in_interp_string: 0,
+            empty_watch: None,
+            output_count: 0,
             annotations: None,
         }
     }
@@ -321,6 +325,18 @@ impl<'ctx> IncludeStack<'ctx> {
     fn in_expansion(&self) -> bool {
         matches!(self.stack.last(), Some(Include::Expansion { .. }))
     }
+
+    /// Whether every expansion above the innermost file has been read.
+    fn expansions_read(&self) -> bool {
+        for each in self.stack.iter().rev() {
+            match each {
+                Include::Expansion { tokens, .. } if tokens.is_empty() => {},
+                Include::Expansion { .. } => return false,
+                Include::File { .. } => return true,
+            }
+        }
+        true
+    }
 }
 
 impl<'ctx> Iterator for IncludeStack<'ctx> {
@@ -413,6 +429,12 @@ pub struct Preprocessor<'ctx> {
     danger_idents: HashMap<Ident, Location>,
     in_interp_string: u32,
 
+    /// Source invocation location and output count at the start of each
+    /// macro expansion.
+    empty_watch: Option<(Location, u64)>,
+    /// Number of non-whitespace output tokens.
+    output_count: u64,
+
     docs_in: VecDeque<(Location, DocComment)>,
 }
 
@@ -454,6 +476,8 @@ impl<'ctx> Preprocessor<'ctx> {
             danger_idents: Default::default(),
             docs_in: Default::default(),
             in_interp_string: 0,
+            empty_watch: None,
+            output_count: 0,
             annotations: None,
         })
     }
@@ -489,6 +513,8 @@ impl<'ctx> Preprocessor<'ctx> {
             danger_idents: Default::default(),
             docs_in: Default::default(),
             in_interp_string: 0,
+            empty_watch: None,
+            output_count: 0,
             annotations: None,
         }
     }
@@ -515,6 +541,18 @@ impl<'ctx> Preprocessor<'ctx> {
             last_input_loc: self.last_input_loc,
             tree: self.history,
         }
+    }
+
+    /// Included `.dmf` files in order.
+    ///
+    /// The last file is the world's skin.
+    pub fn skins(&self) -> &[PathBuf] {
+        &self.skins
+    }
+
+    /// Included `.dmm` paths in preprocessor order.
+    pub fn maps(&self) -> &[PathBuf] {
+        &self.maps
     }
 
     /// Access the ifdef history.
@@ -770,6 +808,9 @@ impl<'ctx> Preprocessor<'ctx> {
         let disabled = !inside_condition && self.is_disabled();
         match read {
             Token![#] => {
+                if !self.include_stack.in_expansion() {
+                    self.context.note_directive(self.last_input_loc);
+                }
                 // preprocessor directive, next thing ought to be an ident
                 expect_token!(Token::Ident(ident, _));
                 match &ident[..] {
@@ -1114,6 +1155,9 @@ impl<'ctx> Preprocessor<'ctx> {
             // identifiers may be macros
             Token::Ident(ref ident, whitespace) => {
                 self.flush_docs();
+                // Track only source invocations, excluding nested expansions.
+                let used_at = (!inside_condition && !self.include_stack.in_expansion())
+                    .then_some(self.last_input_loc);
 
                 // lint for BYOND bug
                 if self.in_interp_string > 0 {
@@ -1123,7 +1167,16 @@ impl<'ctx> Preprocessor<'ctx> {
 
                 // substitute special macros
                 if *ident == ident!("__FILE__") {
-                    let path = self.include_stack.top_file_path().to_str().unwrap();
+                    // Resolve relative to the project directory even when the `.dme` path
+                    // is absolute.
+                    let path = self.include_stack.top_file_path();
+                    let path = self
+                        .env_file
+                        .parent()
+                        .and_then(|dir| path.strip_prefix(dir).ok())
+                        .unwrap_or(path)
+                        .to_str()
+                        .unwrap();
                     let dm_path: String = cfg_select! {
                         windows => path.replace("\\", "/"),
                         _ => path.to_string()
@@ -1180,6 +1233,9 @@ impl<'ctx> Preprocessor<'ctx> {
                         subst,
                     }) if params.is_empty() => {
                         self.annotate_macro(ident, location, Some(docs));
+                        if let Some(at) = used_at {
+                            self.empty_watch = Some((at, self.output_count));
+                        }
                         self.include_stack.stack.push(Include::Expansion {
                             //name: ident.to_owned(),
                             tokens: subst.into_iter().collect(),
@@ -1211,30 +1267,51 @@ impl<'ctx> Preprocessor<'ctx> {
 
                         self.annotate_macro(ident, location, Some(docs));
 
-                        // read arguments
+                        // Read arguments and source spans for stringification.
                         let mut args = Vec::new();
+                        let mut arg_spans = Vec::new();
+                        // Retain whitespace before each argument's comma or closing parenthesis.
+                        let mut arg_trailing = Vec::new();
                         let mut this_arg = Vec::new();
+                        let mut this_spans = Vec::new();
                         let mut parens = 0;
                         loop {
-                            let token = next!();
+                            let Some(located) = self.inner_next() else {
+                                return Err(self.error("unexpected EOF"));
+                            };
+                            let span = (located.start, located.end);
+                            let token = located.token;
                             match token {
                                 Token!['('] => {
                                     parens += 1;
                                     this_arg.push(token);
+                                    this_spans.push(span);
                                 },
                                 Token![')'] => {
                                     if parens == 0 {
+                                        arg_trailing.push(trailing_gap(&this_spans, span.0));
                                         args.push(this_arg);
+                                        arg_spans.push(this_spans);
+                                        // Attribute the expansion to the closing parenthesis, matching
+                                        // DreamMaker's `__LINE__`.
+                                        self.last_input_loc = span.0;
                                         break;
                                     }
                                     parens -= 1;
                                     this_arg.push(token);
+                                    this_spans.push(span);
                                 },
                                 Token![,] if parens == 0 => {
+                                    arg_trailing.push(trailing_gap(&this_spans, span.0));
                                     args.push(this_arg);
+                                    arg_spans.push(this_spans);
                                     this_arg = Vec::new();
+                                    this_spans = Vec::new();
                                 },
-                                _ => this_arg.push(token),
+                                _ => {
+                                    this_arg.push(token);
+                                    this_spans.push(span);
+                                },
                             }
                         }
 
@@ -1251,6 +1328,26 @@ impl<'ctx> Preprocessor<'ctx> {
                             return Err(self.error("wrong number of arguments to macro call"));
                         }
 
+                        // DreamMaker rescans expanded text. Add internal line breaks from
+                        // earlier substituted arguments to the closing-parenthesis line,
+                        // excluding whitespace surrounding each argument.
+                        let arg_breaks: Vec<u32> = args
+                            .iter()
+                            .map(|arg| {
+                                let start = arg.iter().position(|t| *t != Token!['\n']);
+                                let end = arg.iter().rposition(|t| *t != Token!['\n']);
+                                match (start, end) {
+                                    (Some(start), Some(end)) => arg[start..=end]
+                                        .iter()
+                                        .filter(|t| **t == Token!['\n'])
+                                        .count()
+                                        as u32,
+                                    _ => 0,
+                                }
+                            })
+                            .collect();
+                        let mut breaks = 0;
+
                         // paste them into the expansion
                         let mut expansion = VecDeque::new();
                         let mut input = subst.iter().cloned();
@@ -1259,7 +1356,15 @@ impl<'ctx> Preprocessor<'ctx> {
                                 // just an ident = expand it
                                 Token::Ident(ident, ws) => {
                                     match params.iter().position(|x| *x == ident) {
-                                        Some(i) => expansion.extend(args[i].iter().cloned()),
+                                        Some(i) => {
+                                            breaks += arg_breaks[i];
+                                            expansion.extend(args[i].iter().cloned())
+                                        },
+                                        None if ident == ident!("__LINE__") && breaks > 0 => {
+                                            expansion.push_back(Token::Int(
+                                                (self.last_input_loc.line + breaks) as i32,
+                                            ))
+                                        },
                                         None => expansion.push_back(Token::Ident(ident, ws)),
                                     }
                                 },
@@ -1337,13 +1442,72 @@ impl<'ctx> Preprocessor<'ctx> {
                                     Some(Token::Ident(argname, _)) => {
                                         match params.iter().position(|x| *x == argname) {
                                             Some(i) => {
+                                                // Preserve source spacing during stringification.
+                                                let spans = arg_spans
+                                                    .get(i)
+                                                    .filter(|s| s.len() == args[i].len());
                                                 let mut string = String::new();
-                                                for each in &args[i] {
+                                                for (j, each) in args[i].iter().enumerate() {
                                                     use std::fmt::Write;
-                                                    if !string.is_empty() {
-                                                        string.push(' ');
+                                                    if j > 0 {
+                                                        let gap = match spans {
+                                                            // Expanded tokens lack source spans, so estimate their spacing.
+                                                            Some(spans)
+                                                                if spans[j - 1].0
+                                                                    == spans[j - 1].1
+                                                                    || spans[j].0 == spans[j].1 =>
+                                                            {
+                                                                let before = if j >= 2 {
+                                                                    args[i].get(j - 2)
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                guessed_space(
+                                                                    before,
+                                                                    &args[i][j - 1],
+                                                                    each,
+                                                                )
+                                                                    as usize
+                                                            },
+                                                            Some(spans) => {
+                                                                let (prev_end, start) =
+                                                                    (spans[j - 1].1, spans[j].0);
+                                                                if prev_end.file == start.file
+                                                                    && prev_end.line == start.line
+                                                                {
+                                                                    start.column.saturating_sub(
+                                                                        prev_end.column,
+                                                                    )
+                                                                        as usize
+                                                                } else {
+                                                                    1
+                                                                }
+                                                            },
+                                                            None => 1,
+                                                        };
+                                                        string
+                                                            .extend(std::iter::repeat_n(' ', gap));
                                                     }
-                                                    _ = write!(string, "{each}");
+                                                    // Use original literal spelling and raw-string delimiters.
+                                                    let written = match (each, spans) {
+                                                        (
+                                                            Token::Int(_)
+                                                            | Token::Float(_)
+                                                            | Token::String(_, StringKind::Raw),
+                                                            Some(spans),
+                                                        ) => self.context.written_text(spans[j].0),
+                                                        _ => None,
+                                                    };
+                                                    match written {
+                                                        Some(text) => string.push_str(&text),
+                                                        None => _ = write!(string, "{each}"),
+                                                    }
+                                                }
+                                                if spans.is_some() {
+                                                    let trailing =
+                                                        arg_trailing.get(i).copied().unwrap_or(0);
+                                                    string
+                                                        .extend(std::iter::repeat_n(' ', trailing));
                                                 }
                                                 expansion.push_back(Token::String(
                                                     string.into(),
@@ -1376,6 +1540,12 @@ impl<'ctx> Preprocessor<'ctx> {
                                 _ => expansion.push_back(token),
                             }
                         }
+                        if let Some(at) = used_at {
+                            self.empty_watch = Some((at, self.output_count));
+                            if at.line != self.last_input_loc.line {
+                                self.context.note_macro_start(at);
+                            }
+                        }
                         self.include_stack.stack.push(Include::Expansion {
                             //name: ident.to_owned(),
                             tokens: expansion,
@@ -1404,16 +1574,103 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 }
 
+/// Estimates spacing for tokens without source spans.
+///
+/// Preserves identifier spacing flags, separates commas, and spaces
+/// binary operators.
+fn guessed_space(before: Option<&Token>, prev: &Token, next: &Token) -> bool {
+    // Distinguish subtraction from unary minus by the preceding operand.
+    fn operand(t: &Token) -> bool {
+        matches!(
+            t,
+            Token::Ident(..)
+                | Token::Int(_)
+                | Token::Float(_)
+                | Token::String(..)
+                | Token::Punct(
+                    crate::lexer::Punctuation::RParen | crate::lexer::Punctuation::RBracket
+                )
+        )
+    }
+    let minus = Token::Punct(crate::lexer::Punctuation::Sub);
+    if *next == minus && operand(prev) {
+        return true;
+    }
+    if *prev == minus {
+        return before.is_some_and(operand);
+    }
+    fn binary(t: &Token) -> bool {
+        use crate::lexer::Punctuation::*;
+        matches!(
+            t,
+            Token::Punct(
+                Or | And
+                    | Eq
+                    | NotEq
+                    | Less
+                    | Greater
+                    | LessEq
+                    | GreaterEq
+                    | Add
+                    | Mul
+                    | Slash
+                    | Mod
+                    | BitOr
+                    | BitXor
+                    | LShift
+                    | RShift
+                    | Assign
+                    | AddAssign
+                    | SubAssign
+                    | MulAssign
+                    | DivAssign
+                    | QuestionMark
+                    | Colon
+            )
+        )
+    }
+    matches!(prev, Token::Ident(_, true))
+        || matches!(prev, Token::Punct(crate::lexer::Punctuation::Comma))
+        || binary(prev)
+        || binary(next)
+}
+
+/// Counts spaces from the final span to `next` on the same line.
+fn trailing_gap(spans: &[(Location, Location)], next: Location) -> usize {
+    match spans.last() {
+        Some((_, end)) if end.file == next.file && end.line == next.line => {
+            next.column.saturating_sub(end.column) as usize
+        },
+        _ => 0,
+    }
+}
+
 impl<'ctx> Iterator for Preprocessor<'ctx> {
     type Item = LocatedToken;
 
     fn next(&mut self) -> Option<LocatedToken> {
         loop {
             if let Some(token) = self.output.pop_front() {
+                if !token.token.is_whitespace() {
+                    self.output_count += 1;
+                }
                 return Some(token);
             }
 
+            // An empty macro expansion still counts as a proc body's first debug line.
+            if let Some((at, count)) = self.empty_watch
+                && self.include_stack.expansions_read()
+            {
+                if count == self.output_count {
+                    self.context.note_macro_start(at);
+                }
+                self.empty_watch = None;
+            }
+
             if let Some(tok) = self.inner_next() {
+                if matches!(tok.token, Token::InterpStringEnd(_)) && tok.end.line > tok.start.line {
+                    self.context.note_token_end(tok.start, tok.end.line);
+                }
                 // linting for https://www.byond.com/forum/?post=2072419
                 if !tok.token.is_whitespace() && tok.token != Token![#] {
                     if tok.start.file != self.last_printable_input_loc.file
