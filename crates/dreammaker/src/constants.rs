@@ -461,6 +461,7 @@ impl Expression {
             tree: None,
             defines: None,
             current_file_path: None,
+            failed_reads: None,
         }
         .expr(self, None)
     }
@@ -479,6 +480,7 @@ pub fn preprocessor_evaluate(
         tree: None,
         defines: Some(defines),
         current_file_path: Some(current_file_path),
+        failed_reads: None,
     }
     .expr(expr, None)
 }
@@ -497,6 +499,11 @@ pub(crate) fn evaluate_all(context: &Context, tree: &mut ObjectTree) {
             match constant_ident_lookup(tree, ty, &key, false) {
                 Err(err) => context.register_error(err),
                 Ok(ConstLookup::Found(_)) => {},
+                Ok(ConstLookup::Failed(errors)) => {
+                    for err in errors {
+                        context.register_error(err);
+                    }
+                },
                 Ok(ConstLookup::Continue(_)) => {
                     context.register_error(DMError::new(
                         tree[ty].vars[&key].value.location,
@@ -511,6 +518,13 @@ pub(crate) fn evaluate_all(context: &Context, tree: &mut ObjectTree) {
 enum ConstLookup {
     Found(Constant),
     Continue(Option<TypeIndex>),
+    /// A var whose value could not be evaluated.
+    ///
+    /// Holds the unreported errors explaining the failure, whether they are
+    /// the var's own or from a var it read. A var that fails only because a
+    /// var it reads failed passes on that var's unreported errors. The error
+    /// list is empty when those errors have already been reported.
+    Failed(Vec<DMError>),
 }
 
 fn constant_ident_lookup(
@@ -521,7 +535,7 @@ fn constant_ident_lookup(
 ) -> Result<ConstLookup, DMError> {
     // try to read the currently-set value if we can and
     // substitute that in, otherwise try to evaluate it.
-    let (location, type_hint, expr) = {
+    let (location, type_hint, expr, reported_here) = {
         let Some(decl) = tree[ty].get_var_declaration(ident, tree).cloned() else {
             return Ok(ConstLookup::Continue(None)); // definitely doesn't exist
         };
@@ -551,9 +565,25 @@ fn constant_ident_lookup(
                                 var.value.location,
                                 format!("non-const variable: {ident}"),
                             ));
+                        } else if var.value.evaluation_failed {
+                            return Ok(ConstLookup::Failed(Vec::new()));
                         }
                         var.value.being_evaluated = true;
-                        (var.value.location, decl.var_type.type_path, expr)
+                        // `evaluate_all` skips non-const globals, which may
+                        // have runtime initializers. When a global fails on its
+                        // own, the error is reported where it is read, not on
+                        // the global. If it fails because a var it reads
+                        // failed, the global is marked failed like any other
+                        // var, its readers report nothing, and the error is
+                        // reported on that var.
+                        let reported_here =
+                            decl.var_type.flags.is_const() || ty != TypeIndex::new(0);
+                        (
+                            var.value.location,
+                            decl.var_type.type_path,
+                            expr,
+                            reported_here,
+                        )
                     },
                     None => {
                         let c = Constant::Null(Some(decl.var_type.type_path.clone()));
@@ -565,26 +595,42 @@ fn constant_ident_lookup(
         }
     };
     // evaluate full_value
-    let value = ConstantFolder {
+    let mut folder = ConstantFolder {
         location,
         ty,
         tree: Some(tree),
         defines: None,
         current_file_path: None,
-    }
-    .expr(
+        failed_reads: None,
+    };
+    let result = folder.expr(
         &expr,
         if type_hint.is_empty() {
             None
         } else {
             Some(&type_hint)
         },
-    )?;
-    // and store it into 'value', then return it
+    );
+    let failed_reads = folder.failed_reads.take();
     let var = tree[ty].vars.get_mut(ident).unwrap();
-    var.value.constant = Some(value.clone());
     var.value.being_evaluated = false;
-    Ok(ConstLookup::Found(value))
+    match result {
+        Ok(value) => {
+            // store it into 'value', then return it
+            var.value.constant = Some(value.clone());
+            Ok(ConstLookup::Found(value))
+        },
+        Err(err) if failed_reads.is_none() && !reported_here => Err(err),
+        Err(err) => {
+            var.value.evaluation_failed = true;
+            // If a var this one reads failed, that failure is the cause. Pass its
+            // errors along and report nothing for this var.
+            Ok(ConstLookup::Failed(match failed_reads {
+                Some(errors) => errors,
+                None => vec![err],
+            }))
+        },
+    }
 }
 
 struct ConstantFolder<'a> {
@@ -596,6 +642,9 @@ struct ConstantFolder<'a> {
     defines: Option<&'a DefineMap>,
     /// If set, `fexists()` is available.
     current_file_path: Option<&'a Path>,
+    /// Set when a var this expression reads fails to evaluate, holding the
+    /// unreported errors explaining why.
+    failed_reads: Option<Vec<DMError>>,
 }
 
 impl<'a> HasLocation for ConstantFolder<'a> {
@@ -1001,6 +1050,10 @@ impl<'a> ConstantFolder<'a> {
             {
                 ConstLookup::Found(v) => return Ok(v),
                 ConstLookup::Continue(i) => idx = i,
+                ConstLookup::Failed(errors) => {
+                    self.failed_reads.get_or_insert_default().extend(errors);
+                    return Err(self.error(format!("cannot evaluate var: {ident}")));
+                },
             }
         }
         Err(self.error(format!("unknown variable: {ident}")))
