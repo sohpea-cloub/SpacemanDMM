@@ -1237,9 +1237,9 @@ impl ObjectTreeBuilder {
         // DM really does reorder the declaration to appear before the override,
         // but only when a `/proc` block appeared somewhere prior to the
         // override. http://www.byond.com/forum/post/2441385
-        // Correctly implementing the "existence of a /proc block" check would
-        // be too onerous, so let's assume the user wrote something that they
-        // expect DM to compile.
+        // The declaration always goes first here so `..()` finds it.
+        // Constant evaluation of `type::name()` determines DreamMaker's
+        // actual order in `constants::definition_order`.
         let len = proc.value.len();
         match declaration {
             Some(decl) if !proc.value.is_empty() => {
